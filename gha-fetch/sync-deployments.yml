@@ -1,0 +1,257 @@
+# ════════════════════════════════════════════════════════════
+# Sync Deployments — Multi-Project (v3 — Full GraphQL)
+# ════════════════════════════════════════════════════════════
+#
+# Ce workflow :
+#   1. GET /api/v1/projects → récupère tous les projets depuis le backend
+#   2. Extrait les applications avec repo GitHub
+#   3. Exécute le script v3 qui :
+#      - Phase 1 : GraphQL batch → tags de tous les repos
+#      - Phase 2 : Portail → versions déployées (current + previous)
+#      - Phase 3 : Backend → cache lookup des comparaisons
+#      - Phase 4 : GraphQL batch → commits entre tags (non cachés)
+#      - Phase 5 : Assemblage du payload
+#   4. POST /api/v1/deployments/ingest/bulk → envoie tout au backend
+#
+# Zéro appel REST GitHub. Tout passe par GraphQL.
+#
+# Secrets requis :
+#   GITHUB_TOKEN         Token GitHub (scope repo)
+#   DEPLOY_API_URL       ex: https://deploy-api.rdapp.com/api/v1
+#   DEPLOY_API_TOKEN     Token d'auth pour l'API backend
+#   PORTAIL_BASE_URL     URL du Portail Infonuagique
+#
+name: Sync Deployments (Multi-Project)
+
+on:
+  # ── Cron : toutes les 30 minutes ──
+  schedule:
+    - cron: '*/30 * * * *'
+
+  # ── Déclenchement manuel ──
+  workflow_dispatch:
+    inputs:
+      project_id:
+        description: 'ID projet spécifique (vide = tous)'
+        required: false
+        default: ''
+      environment:
+        description: 'Environnement spécifique (dev, staging, prod)'
+        required: false
+        default: ''
+
+  # ── Webhook depuis l'API ──
+  repository_dispatch:
+    types: [deployment-sync-multi-project]
+
+env:
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  DEPLOY_API_URL: ${{ secrets.DEPLOY_API_URL }}
+  DEPLOY_API_TOKEN: ${{ secrets.DEPLOY_API_TOKEN }}
+  PORTAIL_BASE_URL: ${{ secrets.PORTAIL_BASE_URL }}
+  PROJECT_FILTER: ${{ github.event.inputs.project_id || '' }}
+  ENV_FILTER: ${{ github.event.inputs.environment || '' }}
+
+jobs:
+  sync-deployments:
+    name: Sync Deployments
+    runs-on: ubuntu-latest
+    timeout-minutes: 10  # Réduit de 20 à 10 (v3 est beaucoup plus rapide)
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq jq curl
+
+      # ─────────────────────────────────────────
+      # 1. Récupérer les projets depuis le backend
+      # ─────────────────────────────────────────
+      - name: Fetch projects from API
+        id: projects
+        run: |
+          echo "::group::Fetching projects"
+
+          PROJECTS_SUMMARY=$(curl -sf \
+            -H "Authorization: Bearer ${DEPLOY_API_TOKEN}" \
+            -H "Accept: application/json" \
+            "${DEPLOY_API_URL}/projects")
+
+          if [ -z "$PROJECTS_SUMMARY" ] || [ "$PROJECTS_SUMMARY" = "[]" ]; then
+            echo "::warning::Aucun projet trouvé"
+            echo "count=0" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+
+          # Filtrer si project_id spécifié
+          if [ -n "$PROJECT_FILTER" ]; then
+            PROJECTS_SUMMARY=$(echo "$PROJECTS_SUMMARY" | jq --arg id "$PROJECT_FILTER" \
+              '[.[] | select(.slug == $id)]')
+          fi
+
+          COUNT=$(echo "$PROJECTS_SUMMARY" | jq length)
+          echo "Projets trouvés: $COUNT"
+
+          # Récupérer le détail complet de chaque projet
+          echo "[]" > /tmp/projects.json
+
+          for i in $(seq 0 $((COUNT - 1))); do
+            SLUG=$(echo "$PROJECTS_SUMMARY" | jq -r ".[$i].slug")
+            NAME=$(echo "$PROJECTS_SUMMARY" | jq -r ".[$i].name")
+
+            echo "  → $NAME ($SLUG)"
+
+            PROJECT_FULL=$(curl -sf \
+              -H "Authorization: Bearer ${DEPLOY_API_TOKEN}" \
+              -H "Accept: application/json" \
+              "${DEPLOY_API_URL}/projects/${SLUG}")
+
+            if [ -n "$PROJECT_FULL" ] && [ "$PROJECT_FULL" != "{}" ]; then
+              jq --argjson p "$PROJECT_FULL" '. + [$p]' /tmp/projects.json > /tmp/projects_tmp.json
+              mv /tmp/projects_tmp.json /tmp/projects.json
+            else
+              echo "    ⚠ Impossible de récupérer les détails"
+            fi
+          done
+
+          FINAL_COUNT=$(jq 'length' /tmp/projects.json)
+          echo "count=$FINAL_COUNT" >> $GITHUB_OUTPUT
+          echo "Projets avec détails: $FINAL_COUNT"
+          echo "::endgroup::"
+
+      # ─────────────────────────────────────────
+      # 2. Extraire les applications avec repo GitHub
+      # ─────────────────────────────────────────
+      - name: Extract applications with GitHub repos
+        if: steps.projects.outputs.count != '0'
+        run: |
+          echo "::group::Extracting applications"
+          PROJECTS=$(cat /tmp/projects.json)
+          PROJECT_COUNT=$(echo "$PROJECTS" | jq 'length')
+
+          echo "[]" > /tmp/applications_with_repos.json
+
+          for i in $(seq 0 $((PROJECT_COUNT - 1))); do
+            PROJECT=$(echo "$PROJECTS" | jq ".[$i]")
+            PROJECT_SLUG=$(echo "$PROJECT" | jq -r '.slug')
+            PROJECT_NAME=$(echo "$PROJECT" | jq -r '.name')
+
+            echo "Projet: $PROJECT_NAME ($PROJECT_SLUG)"
+
+            # Extraire les apps avec un repo GitHub
+            APPLICATIONS=$(echo "$PROJECT" | jq '[.apps // [] | .[] | select(.repo != null and .repo != "" and (.repo | contains("github.com")))]')
+
+            APP_COUNT=$(echo "$APPLICATIONS" | jq 'length')
+            echo "  Applications avec repo GitHub: $APP_COUNT"
+
+            [ "$APP_COUNT" -eq 0 ] && continue
+
+            # Enrichir avec le contexte projet
+            ENRICHED=$(echo "$APPLICATIONS" | jq --argjson project "$PROJECT" \
+              '[.[] | . + {project: $project}]')
+
+            echo "$ENRICHED" > "/tmp/apps_${PROJECT_SLUG}.json"
+            jq -s '.[0] + .[1]' /tmp/applications_with_repos.json "/tmp/apps_${PROJECT_SLUG}.json" > /tmp/apps_new.json
+            mv /tmp/apps_new.json /tmp/applications_with_repos.json
+            rm -f "/tmp/apps_${PROJECT_SLUG}.json"
+          done
+
+          TOTAL_APPS=$(jq 'length' /tmp/applications_with_repos.json)
+          echo "Total applications: $TOTAL_APPS"
+          echo "::endgroup::"
+
+      # ─────────────────────────────────────────
+      # 3. Exécuter le script v3 (Full GraphQL)
+      # ─────────────────────────────────────────
+      - name: Fetch deployments (GraphQL + Portail + Cache)
+        if: steps.projects.outputs.count != '0'
+        env:
+          BACKEND_URL: ${{ secrets.DEPLOY_API_URL }}
+          PORTAIL_BASE_URL: ${{ secrets.PORTAIL_BASE_URL }}
+        run: |
+          chmod +x .github/scripts/fetch-deployments-multi-project.sh
+          .github/scripts/fetch-deployments-multi-project.sh
+
+      # ─────────────────────────────────────────
+      # 4. POST les résultats vers le backend
+      # ─────────────────────────────────────────
+      - name: Push results to API
+        if: steps.projects.outputs.count != '0'
+        run: |
+          if [ ! -f /tmp/deployments-payload.json ]; then
+            echo "::warning::Aucun payload généré"
+            exit 0
+          fi
+
+          echo "::group::Pushing to API"
+          DEPLOY_COUNT=$(jq '.metadata.totalDeployments' /tmp/deployments-payload.json)
+          PAYLOAD_SIZE=$(wc -c < /tmp/deployments-payload.json)
+          echo "Déploiements: $DEPLOY_COUNT"
+          echo "Payload: $PAYLOAD_SIZE bytes"
+
+          HTTP_CODE=$(curl -s -o /tmp/deploy-response.json -w "%{http_code}" \
+            -X POST \
+            -H "Authorization: Bearer ${DEPLOY_API_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -H "X-GHA-Run-Id: ${GITHUB_RUN_ID}" \
+            -d @/tmp/deployments-payload.json \
+            "${DEPLOY_API_URL}/deployments/ingest/bulk")
+
+          echo "HTTP $HTTP_CODE"
+          jq '.' /tmp/deploy-response.json 2>/dev/null || cat /tmp/deploy-response.json
+
+          if [ "$HTTP_CODE" -ge 400 ]; then
+            echo "::error::Ingest failed (HTTP $HTTP_CODE)"
+            exit 1
+          fi
+
+          echo "✓ Deployments synchronized"
+          echo "::endgroup::"
+
+      # ─────────────────────────────────────────
+      # 5. Summary
+      # ─────────────────────────────────────────
+      - name: Job summary
+        if: always()
+        run: |
+          echo "## 🚀 Deployments Sync Results (v3)" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+
+          if [ -f /tmp/deployments-payload.json ]; then
+            METADATA=$(jq '.metadata' /tmp/deployments-payload.json)
+
+            echo "| Metric | Value |" >> $GITHUB_STEP_SUMMARY
+            echo "|--------|-------|" >> $GITHUB_STEP_SUMMARY
+            echo "| Déploiements | $(echo "$METADATA" | jq -r '.totalDeployments') |" >> $GITHUB_STEP_SUMMARY
+            echo "| Comparaisons | $(echo "$METADATA" | jq -r '.totalComparisons') |" >> $GITHUB_STEP_SUMMARY
+            echo "| En cache | $(echo "$METADATA" | jq -r '.cachedComparisons') |" >> $GITHUB_STEP_SUMMARY
+            echo "| Nouvelles | $(echo "$METADATA" | jq -r '.newComparisons') |" >> $GITHUB_STEP_SUMMARY
+            echo "| Run ID | \`${GITHUB_RUN_ID}\` |" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "> **Mode** : Full GraphQL — 0 appels REST GitHub" >> $GITHUB_STEP_SUMMARY
+          fi
+
+          if [ -f /tmp/deploy-response.json ]; then
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "### Backend Response" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "| Metric | Value |" >> $GITHUB_STEP_SUMMARY
+            echo "|--------|-------|" >> $GITHUB_STEP_SUMMARY
+            echo "| Saved | $(jq -r '.totalDeploymentsSaved // 0' /tmp/deploy-response.json) |" >> $GITHUB_STEP_SUMMARY
+            echo "| Comparisons saved | $(jq -r '.totalComparisonsSaved // 0' /tmp/deploy-response.json) |" >> $GITHUB_STEP_SUMMARY
+            echo "| Environments | $(jq -r '.environmentsProcessed // 0' /tmp/deploy-response.json) |" >> $GITHUB_STEP_SUMMARY
+
+            ERRORS=$(jq -r '.errors // [] | length' /tmp/deploy-response.json)
+            if [ "$ERRORS" -gt 0 ]; then
+              echo "" >> $GITHUB_STEP_SUMMARY
+              echo "### ⚠️ Erreurs ($ERRORS)" >> $GITHUB_STEP_SUMMARY
+              jq -r '.errors[]' /tmp/deploy-response.json | while read -r err; do
+                echo "- $err" >> $GITHUB_STEP_SUMMARY
+              done
+            fi
+          else
+            echo "⚠️ Aucun résultat (pas d'applications avec repo GitHub)" >> $GITHUB_STEP_SUMMARY
+          fi
